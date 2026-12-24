@@ -15,19 +15,27 @@
 // Also reposition the index to the point at time offset t (or the total number of segments).
 int32 StatefulParamQueue::next_segment_start(int32 t, ParamValue& y)
 {
+	y = init_y;
 	if (!q) return INT32_MAX;
 
 	int32 n = q->getPointCount();
 	if (n < 0) n = 0; // should never happen (host provided bad point count)
 
-	int32 t1;
+	int32 t1 = INT32_MAX;
 	if (index < n)
-		q->getPoint(index, t1, y);
+	{
+		if (q->getPoint(index, t1, y) != kResultOk)
+			t1 = INT32_MAX;
+		y = constrain(y, init_y);
+	}
 	else
 	{
-		y = init_y;
 		if (n > 0)
-			q->getPoint(n - 1, t1, y);
+		{
+			int32 dummy;
+			q->getPoint(n - 1, dummy, y);
+			y = constrain(y, init_y);
+		}
 		t1 = INT32_MAX;
 	}
 
@@ -35,7 +43,9 @@ int32 StatefulParamQueue::next_segment_start(int32 t, ParamValue& y)
 	{
 		while ((uint32)++index < (uint32)n)
 		{
-			q->getPoint(index, t1, y);
+			if (q->getPoint(index, t1, y) != kResultOk)
+				t1 = INT32_MAX;
+			y = constrain(y, init_y);
 			if (t1 > t)
 				return t1;
 		}
@@ -46,9 +56,11 @@ int32 StatefulParamQueue::next_segment_start(int32 t, ParamValue& y)
 	{
 		while (--index >= 0)
 		{
-			int32 t0;
-			ParamValue y0;
-			q->getPoint(index, t0, y0);
+			int32 t0 = INT32_MAX;
+			ParamValue y0 = init_y;
+			if (q->getPoint(index, t0, y0) != kResultOk)
+				t0 = INT32_MAX;
+			y0 = constrain(y0, init_y);
 			if (t0 <= t)
 			{
 				++index;
@@ -68,8 +80,16 @@ ParamValue StatefulParamQueue::value_at(int32 t)
 	int32 t1 = next_segment_start(t, y1);
 	int32 t0 = -1;
 	ParamValue y0 = init_y;
-	if (index > 0)
-		q->getPoint(index - 1, t0, y0);
+	if (q && (index > 0))
+	{
+		int32 t0_new = t0;
+		ParamValue y0_new = y0;
+		if (q->getPoint(index - 1, t0_new, y0_new) == kResultOk)
+		{
+			t0 = t0_new;
+			y0 = constrain(y0_new, init_y);
+		}
+	}
 	return interpolate(t0, y0, t1, y1, t);
 }
 
@@ -78,7 +98,7 @@ Curve::Curve(void)
 	LOG("Curve constructor called.\n");
 	setControllerClass(FUID(CurveControllerUID));
 	processSetup.maxSamplesPerBlock = INT32_MAX;
-	for (int32 i = 0; i < num_curve_points; ++i)
+	for (ParamID i = 0; i < num_curve_points; ++i)
 		param_value[i] = (ParamValue)i / (ParamValue)num_intervals;
 	LOG("Curve constructor exited.\n");
 }
@@ -99,7 +119,7 @@ tresult PLUGIN_API Curve::initialize(FUnknown* context)
 		return result;
 	}
 
-	for (int32 i = 0; i < num_curve_points; ++i)
+	for (ParamID i = 0; i < num_curve_points; ++i)
 		param_value[i] = (ParamValue)i / (ParamValue)num_intervals;
 
 	LOG("Curve::initialize exited normally.\n");
@@ -138,58 +158,13 @@ tresult PLUGIN_API Curve::setProcessing(TBool state)
 tresult PLUGIN_API Curve::setState(IBStream* state)
 {
 	LOG("Curve::setState called.\n");
+	if (!state) return kResultFalse;
 
 	IBStreamer streamer(state, kLittleEndian);
-	int32 num_in_curve_points;
-	if (!streamer.readInt32(num_in_curve_points))
+	if (!read_saved_state(streamer, param_value))
 	{
-		LOG("Curve::setState unable to read curve point count.\n");
+		LOG("Curve::setState failed.\n");
 		return kResultFalse;
-	}
-	if (num_in_curve_points < 2)
-	{
-		LOG("Curve::setState received illegal curve point count of %d.\n", num_in_curve_points);
-		return kResultFalse;
-	}
-
-	if (num_in_curve_points == num_curve_points)
-	{
-		if (!streamer.readDoubleArray(param_value, num_curve_points))
-		{
-			LOG("Curve::setState unable to read %u curve points.\n", num_curve_points);
-			return kResultFalse;
-		}
-	}
-	else
-	{
-		ParamValue in_curve[2] = { 0. };
-		int32 in_cp1 = -1;
-		for (int32 i = 0; i < num_curve_points; ++i)
-		{
-			ParamValue x = (ParamValue)i / (ParamValue)num_curve_points;
-			for (; (ParamValue)in_cp1 / (ParamValue)num_in_curve_points < x; ++in_cp1)
-			{
-				in_curve[0] = in_curve[1];
-				if (in_cp1 < num_in_curve_points)
-				{
-					if (!streamer.readDouble(in_curve[1]))
-					{
-						LOG("Curve::setState unable to read curve points during resizing from %d to %d points.\n", num_in_curve_points, num_curve_points);
-						return kResultFalse;
-					}
-				}
-			}
-			param_value[i] = curve_y(2, in_curve, x * (ParamValue)num_in_curve_points - (ParamValue)(in_cp1 - 1));
-		}
-	}
-
-	for (uint32 i = 0; i < num_curved_params; ++i)
-	{
-		if (!streamer.readDoubleArray(&param_value[num_curve_points + 2 * i], 2))
-		{
-			LOG("Curve::setState stopped early with %dx3 curved params read.\n", i);
-			return kResultOk;
-		}
 	}
 
 	LOG("Curve::setState exited successfully.\n");
@@ -199,6 +174,7 @@ tresult PLUGIN_API Curve::setState(IBStream* state)
 tresult PLUGIN_API Curve::getState(IBStream* state)
 {
 	LOG("Curve::getState called.\n");
+	if (!state) return kResultFalse;
 
 	IBStreamer streamer(state, kLittleEndian);
 	if (!streamer.writeInt32(num_curve_points) || !streamer.writeDoubleArray(param_value, num_params))
@@ -250,16 +226,21 @@ tresult PLUGIN_API Curve::process(ProcessData& data)
 	// We shouldn't be asked for any audio, but process it anyway (emit silence) to tolerate uncompliant hosts.
 	const bool is32bit = (data.symbolicSampleSize == kSample32);
 	const size_t buffersize = data.numSamples * (is32bit ? sizeof(Sample32) : sizeof(Sample64));
-	if ((is32bit || (data.symbolicSampleSize == kSample64)) && (buffersize > 0))
+	if (data.outputs && (is32bit || (data.symbolicSampleSize == kSample64)) && (buffersize > 0))
 	{
 		for (int32 i = 0; i < data.numOutputs; ++i)
 		{
-			for (int32 j = 0; j < data.outputs[i].numChannels; ++j)
+			const int32 numChannels = data.outputs[i].numChannels;
+			const int32 n = (numChannels > 64) ? 64 : numChannels;
+			if (void** const buffers = is32bit ? (void**)data.outputs[i].channelBuffers32 : (void**)data.outputs[i].channelBuffers64)
 			{
-				if (void* channelbuffer = is32bit ? (void*)data.outputs[i].channelBuffers32[j] : (void*)data.outputs[i].channelBuffers64[j])
-					memset(channelbuffer, 0, buffersize);
+				for (int32 j = 0; j < n; ++j)
+				{
+					if (buffers[j])
+						memset(buffers[j], 0, buffersize);
+				}
 			}
-			data.outputs[i].silenceFlags = (1ULL << data.outputs[i].numChannels) - 1ULL;
+			data.outputs[i].silenceFlags = ((0 <= numChannels) && (numChannels < 64)) ? ((1ULL << numChannels) - 1ULL) : ~0ULL;
 		}
 	}
 
@@ -275,10 +256,12 @@ tresult PLUGIN_API Curve::process(ProcessData& data)
 				{
 					const ParamID id = q->getParameterId();
 					const int32 numPoints = q->getPointCount();
-					if (id < num_params && numPoints > 0)
+					if ((id < num_params) && (numPoints > 0))
 					{
 						int32 dummy;
-						q->getPoint(numPoints - 1, dummy, param_value[id]);
+						ParamValue v = param_value[id];
+						if (q->getPoint(numPoints - 1, dummy, v) == kResultOk)
+							param_value[id] = constrain(v, param_value[id]);
 					}
 				}
 			}
@@ -326,8 +309,8 @@ tresult PLUGIN_API Curve::process(ProcessData& data)
 	}
 
 	// Initialize automation curves for curve function points from saved values.
-	for (int32 cp = 0; cp < num_curve_points; ++cp)
-		cp_in[cp].init_y = param_value[cp];
+	for (ParamID cp = 0; cp < num_curve_points; ++cp)
+		cp_in[cp].init_y = constrain(param_value[cp], (ParamValue)cp / (ParamValue)num_intervals);
 
 	// Sample-accurate translation of each in-parameter to each out-parameter:
 	for (ParamID id = 0; id < num_curved_params; ++id)
@@ -338,19 +321,31 @@ tresult PLUGIN_API Curve::process(ProcessData& data)
 			continue;
 
 		// Reset all automation curves of curve function points (for efficiency).
-		for (int32 cp = 0; cp < num_curve_points; ++cp)
+		for (ParamID cp = 0; cp < num_curve_points; ++cp)
 			cp_in[cp].index = 0;
 
 		// For each segment of the in-parameter's automation curve...
 		int32 t0 = -1;
-		ParamValue x0 = param_value[num_curve_points + 2 * id];
+		ParamValue x0 = constrain(param_value[num_curve_points + 2 * id], 0.);
 		for (int32 i = 0; i <= n; ++i)
 		{
 			// Let (t0,x0)--(t1,x1) be the start and end points of this in-parameter curve segment.
 			int32 t1 = data.numSamples;
 			ParamValue x1 = x0;
 			if (i < n)
-				param_in[id]->getPoint(i, t1, x1);
+			{
+				int32 t1_new = t1;
+				ParamValue x1_new = x1;
+				if (param_in[id]->getPoint(i, t1_new, x1_new) == kResultOk)
+				{
+					x1_new = constrain(x1_new, x1);
+					if (t1_new >= data.numSamples) t1_new = data.numSamples - 1;
+					if (t1_new < 0) t1_new = 0;
+					if (t1_new <= t0) { x0 = x1_new; continue; } // host served misordered queue (should never happen)
+					t1 = t1_new;
+					x1 = x1_new;
+				}
+			}
 
 			// Line (t0,x0)--(t1,x1) spans a range of x-values bounded by a series of curve points [cp0, cp1, ...].
 			// As time progresses from t0 to t1, the values of the curve points cp0, cp1, ... might also change
@@ -372,19 +367,20 @@ tresult PLUGIN_API Curve::process(ProcessData& data)
 				{
 					constexpr auto floord = static_cast<ParamValue(*)(ParamValue)>(std::floor);
 					constexpr auto ceild = static_cast<ParamValue(*)(ParamValue)>(std::ceil);
-					int32 cp = (x0 <= x1 ? ceild : floord)(x_nudged * intervals);
-					if (cp < 0) cp = 0; else if (num_curve_points <= cp) cp = num_curve_points - 1;
+					int32 cp = static_cast<int32>((x0 <= x1 ? ceild : floord)(x_nudged * intervals));
+					if (cp < 0) cp = 0; else if ((int32)num_curve_points <= cp) cp = (int32)num_curve_points - 1;
 					const ParamValue x_cp = (ParamValue)cp / intervals;
-					t_cp = std::round((ParamValue)t0 + (ParamValue)(t1 - t0) * ((x_cp - x0) / (x1 - x0)));
-					if (t_cp <= t) t_cp = t + 1;
-					if (t_cp > t1) t_cp = t1;
+					const ParamValue t_cp_dbl = std::round((ParamValue)t0 + (ParamValue)(t1 - t0) * ((x_cp - x0) / (x1 - x0)));
+					t_cp = !(t_cp_dbl > (ParamValue)t) ? (t + 1) // also catches NaN
+						: (t_cp_dbl >= (ParamValue)t1) ? t1
+						: static_cast<int32>(t_cp_dbl);
 				}
 
 				// Find the indexes cp0 and cp1 of the curve function points that bound interval (x, x_cp].
 				int32 cp0 = (int32)(std::floor(x_nudged * intervals) + 0.1);
-				if (cp0 < 0) cp0 = 0; else if (cp0 >= num_curve_points) cp0 = num_curve_points - 1;
+				if (cp0 < 0) cp0 = 0; else if (cp0 >= (int32)num_curve_points) cp0 = (int32)num_curve_points - 1;
 				int32 cp1 = (int32)(std::ceil(x_nudged * intervals) + 0.1);
-				if (cp1 < 0) cp1 = 0; else if (cp1 >= num_curve_points) cp1 = num_curve_points - 1;
+				if (cp1 < 0) cp1 = 0; else if (cp1 >= (int32)num_curve_points) cp1 = (int32)num_curve_points - 1;
 
 				// Advance (t,x) to the earliest of the following three events:
 				// (a) line segment (t0,x0)--(t1,x1) moves into a new interval of the curve function or ends (at t_cp),
@@ -397,6 +393,13 @@ tresult PLUGIN_API Curve::process(ProcessData& data)
 				if (t_cp0 < t) t = t_cp0;
 				if (t_cp1 < t) t = t_cp1;
 				x = interpolate(t0, x0, t1, x1, t);
+
+				// The new x might be in a new curve interval (e.g., the first point along (t0,x0)--(t,x) that
+				// leaves curve interval cp0..cp1), so recompute the new cp0..cp1 curve interval we've entered.
+				cp0 = (int32)(std::floor(x * intervals) + 0.1);
+				if (cp0 < 0) cp0 = 0; else if (cp0 >= (int32)num_curve_points) cp0 = (int32)num_curve_points - 1;
+				cp1 = (int32)(std::ceil(x * intervals) + 0.1);
+				if (cp1 < 0) cp1 = 0; else if (cp1 >= (int32)num_curve_points) cp1 = (int32)num_curve_points - 1;
 
 				// Compute the y-value returned by the curve function for x at time t.
 				if (cp0 == cp1)
@@ -411,6 +414,7 @@ tresult PLUGIN_API Curve::process(ProcessData& data)
 					const ParamValue cp1_y = cp_in[cp1].value_at(t);
 					y = cp0_y + (cp1_y - cp0_y) * ((x - cp0_x) / (cp1_x - cp0_x));
 				}
+				y = constrain(y, param_value[num_curve_points + 2 * id + 1]); // handles rounding errors
 
 				// Output point (x,y) and update stored param values.
 				if (t < data.numSamples)
@@ -434,7 +438,7 @@ tresult PLUGIN_API Curve::process(ProcessData& data)
 	// Update stored curve-point values for the next call to process().
 	if (curve_changed)
 	{
-		for (int32 cp = 0; cp < num_curve_points; ++cp)
+		for (ParamID cp = 0; cp < num_curve_points; ++cp)
 		{
 			if (cp_in[cp].q)
 			{
@@ -442,7 +446,10 @@ tresult PLUGIN_API Curve::process(ProcessData& data)
 				if (n > 0)
 				{
 					int32 dummy;
-					cp_in[cp].q->getPoint(n - 1, dummy, param_value[cp]);
+					ParamValue v = param_value[cp];
+					if (cp_in[cp].q->getPoint(n - 1, dummy, v) == kResultOk)
+						param_value[cp] = constrain(v, param_value[cp]);
+
 				}
 			}
 		}

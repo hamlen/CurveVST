@@ -62,12 +62,12 @@ tresult PLUGIN_API CurveController::initialize(FUnknown* context)
 	addUnit(new Unit(STR16("Curve"), kCurveUnitId));
 	addUnit(new Unit(STR16("I/O Parameters"), kIOUnitId));
 
-	for (int32 i = 0; i < num_curve_points; ++i)
+	for (ParamID i = 0; i < num_curve_points; ++i)
 	{
 		uint32_to_str16(cindex, i);
 		parameters.addParameter(cname, nullptr, 0, (ParamValue)i / (ParamValue)num_intervals, ParameterInfo::kCanAutomate, i, kCurveUnitId);
 	}
-	for (int32 i = 0; i < num_curved_params; ++i)
+	for (ParamID i = 0; i < num_curved_params; ++i)
 	{
 		uint32_to_str16(iindex, i + 1);
 		uint32_to_str16(oindex, i + 1);
@@ -96,64 +96,19 @@ tresult PLUGIN_API CurveController::setComponentState(IBStream* state)
 		return kResultFalse;
 	}
 
+	ParamValue values[num_params];
+	for (ParamID i = 0; i < num_params; ++i)
+		values[i] = getParamNormalized(i);
+
 	IBStreamer streamer(state, kLittleEndian);
-	int32 num_in_curve_points;
-	if (!streamer.readInt32(num_in_curve_points))
+	if (!read_saved_state(streamer, values))
 	{
-		LOG("Curve::setState unable to read curve point count.\n");
-		return kResultFalse;
-	}
-	if (num_in_curve_points < 2)
-	{
-		LOG("Curve::setState received illegal curve point count of %d.\n", num_in_curve_points);
+		LOG("CurveController::setComponentState failed to read a valid state.\n");
 		return kResultFalse;
 	}
 
-	if (num_in_curve_points == num_curve_points)
-	{
-		ParamValue vals[num_curve_points];
-		if (!streamer.readDoubleArray(vals, num_curve_points))
-		{
-			LOG("CurveController::setComponentState failed due to streamer error.\n");
-			return kResultFalse;
-		}
-		for (uint32 i = 0; i < num_curve_points; ++i)
-			setParamNormalized(i, vals[i]);
-	}
-	else
-	{
-		ParamValue in_curve[2] = { 0. };
-		int32 in_cp1 = -1;
-		for (int32 i = 0; i < num_curve_points; ++i)
-		{
-			ParamValue x = (ParamValue)i / (ParamValue)num_curve_points;
-			for (; (ParamValue)in_cp1 / (ParamValue)num_in_curve_points < x; ++in_cp1)
-			{
-				in_curve[0] = in_curve[1];
-				if (in_cp1 < num_in_curve_points)
-				{
-					if (!streamer.readDouble(in_curve[1]))
-					{
-						LOG("Curve::setState unable to read curve points during resizing from %d to %d points.\n", num_in_curve_points, num_curve_points);
-						return kResultFalse;
-					}
-				}
-			}
-			setParamNormalized(i, curve_y(2, in_curve, x * (ParamValue)num_in_curve_points - (ParamValue)(in_cp1 - 1)));
-		}
-	}
-
-	for (uint32 i = 0; i < num_curved_params; ++i)
-	{
-		ParamValue vals[2];
-		if (!streamer.readDoubleArray(vals, 2))
-		{
-			LOG("CurveController::setComponentState stopped early with %dx3 curved params read.\n", i);
-			return kResultOk;
-		}
-		setParamNormalized(num_curve_points + 2 * i, vals[0]);
-		setParamNormalized(num_curve_points + 2 * i + 1, vals[1]);
-	}
+	for (ParamID i = 0; i < num_params; ++i)
+		setParamNormalized(i, values[i]);
 
 	LOG("CurveController::setComponentState exited normally.\n");
 	return kResultOk;

@@ -11,3 +11,4 @@ The curving is sample-accurate for all changes to sent to the **In** and **Curve
 
 * v1.0 - initial release
 * v1.1 - support sample-accurate automation of curve function points
+* v1.2 - improve robustness & precision
