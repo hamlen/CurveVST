@@ -218,31 +218,38 @@ tresult PLUGIN_API Curve::getRoutingInfo(RoutingInfo& inInfo, RoutingInfo& outIn
 	}
 }
 
-tresult PLUGIN_API Curve::process(ProcessData& data)
+static inline void silence_audio_outputs(const ProcessData& data)
 {
-	if (data.numSamples < 0)
-		return kResultFalse;
+	if (!data.outputs) return;
 
-	// We shouldn't be asked for any audio, but process it anyway (emit silence) to tolerate uncompliant hosts.
 	const bool is32bit = (data.symbolicSampleSize == kSample32);
-	const size_t buffersize = data.numSamples * (is32bit ? sizeof(Sample32) : sizeof(Sample64));
-	if (data.outputs && (is32bit || (data.symbolicSampleSize == kSample64)) && (buffersize > 0))
+	const bool is64bit = (data.symbolicSampleSize == kSample64);
+	const size_t buffersize = static_cast<size_t>(((data.numSamples >= 0) ? data.numSamples : 0) * (is32bit ? sizeof(Sample32) : sizeof(Sample64)));
+	for (int32 i = 0; i < data.numOutputs; ++i)
 	{
-		for (int32 i = 0; i < data.numOutputs; ++i)
+		AudioBusBuffers& bus = data.outputs[i];
+		const int32 n = (bus.numChannels > 64) ? 64 : bus.numChannels;
+		if ((buffersize > 0) && (n > 0))
 		{
-			const int32 numChannels = data.outputs[i].numChannels;
-			const int32 n = (numChannels > 64) ? 64 : numChannels;
-			if (void** const buffers = is32bit ? (void**)data.outputs[i].channelBuffers32 : (void**)data.outputs[i].channelBuffers64)
+			if ((is32bit && bus.channelBuffers32) || (is64bit && bus.channelBuffers64))
 			{
 				for (int32 j = 0; j < n; ++j)
 				{
-					if (buffers[j])
-						memset(buffers[j], 0, buffersize);
+					if (void* const buffer = is32bit ? static_cast<void*>(bus.channelBuffers32[j]) : static_cast<void*>(bus.channelBuffers64[j]))
+						memset(buffer, 0, buffersize);
 				}
 			}
-			data.outputs[i].silenceFlags = ((0 <= numChannels) && (numChannels < 64)) ? ((1ULL << numChannels) - 1ULL) : ~0ULL;
 		}
+		bus.silenceFlags = (n <= 0) ? 0ULL : (n >= 64) ? ~0ULL : ((1ULL << n) - 1ULL);
 	}
+}
+
+tresult PLUGIN_API Curve::process(ProcessData& data)
+{
+	if (data.numSamples < 0) return kResultFalse;
+
+	// We shouldn't be asked for any audio, but process it anyway (emit silence) to tolerate uncompliant hosts.
+	silence_audio_outputs(data);
 
 	// If the host wants to flush parameters without processing, do so and exit.
 	if (data.numSamples <= 0)
